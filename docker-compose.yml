@@ -1,0 +1,61 @@
+version: "3.8"
+
+services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: notifications_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5433:5432" # Use 5433 to avoid port collisions with other postgres containers
+    volumes:
+      - postgres_notif_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379" # Use 6380 to avoid port collisions
+
+  api:
+    build: .
+    ports:
+      - "8001:8000" # Use 8001 to avoid port collisions
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/notifications_db
+    depends_on:
+      - db
+      - redis
+
+  # High priority Celery worker
+  worker_high:
+    build: .
+    command: celery -A tasks.celery_app worker -Q high --loglevel=info
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/notifications_db
+    depends_on:
+      - redis
+      - db
+
+  # Medium priority Celery worker
+  worker_medium:
+    build: .
+    command: celery -A tasks.celery_app worker -Q medium --loglevel=info
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/notifications_db
+    depends_on:
+      - redis
+      - db
+
+  # Low priority Celery worker
+  worker_low:
+    build: .
+    command: celery -A tasks.celery_app worker -Q low --loglevel=info
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/notifications_db
+    depends_on:
+      - redis
+      - db
+
+volumes:
+  postgres_notif_data:
