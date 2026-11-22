@@ -1,63 +1,73 @@
 # Notification Dispatch Service
 
-A unified notification dispatch microservice built with FastAPI, Redis, and Celery, designed for template-based priority notification delivery (Email, SMS, Webhooks) with exponential backoff retries.
+[![tests](https://github.com/Lochinbek-Rasuljonov/notification-dispatch-service/actions/workflows/tests.yml/badge.svg)](https://github.com/Lochinbek-Rasuljonov/notification-dispatch-service/actions/workflows/tests.yml)
 
-## Features
-- **Template Engine**: Dynamically compiles message subjects and bodies using placeholders (e.g. `{{ username }}`, `{{ amount }}`) stored inside PostgreSQL.
-- **Priority Routing**: Automatically routes notifications into separate Celery queues (`high`, `medium`, `low`) based on delivery urgency.
-- **Webhook Delivery & Retries**: Delivers actual JSON payloads via HTTP POST requests to recipient webhook URLs with connection time limits.
-- **Exponential Backoff**: Tasks that fail during dispatch (e.g., recipient API returns a 5xx error or mail server timeout) are automatically queued for retries with exponential delay (`30 * 2^retry_count` seconds).
-- **Delivery Log System**: Tracks audit logs of all notifications with status updates (`pending`, `processing`, `sent`, `failed`) and exact error messages.
+A small service that sends notifications from templates over email, SMS and webhooks. It is built with FastAPI, async SQLAlchemy 2.0, PostgreSQL, Redis and Celery.
 
-## System Architecture
+## How it works
+
+- **Templates.** Templates are stored in PostgreSQL with placeholders like `{{ name }}`. Values are inserted as plain text, so characters such as `\` or `$` can't break the output.
+- **Priority queues.** Every notification goes to the `high`, `medium` or `low` Celery queue. Each queue has its own worker, so urgent messages never wait behind bulk ones.
+- **Retries with backoff.** A failed delivery is retried after 30 s, then 60 s (the delay doubles each time), up to 3 attempts in total. The attempt count lives in the database and there is exactly one place that schedules a retry, so a message is never sent more times than allowed. A finished notification is never sent again, even if its task runs twice.
+- **Delivery log.** Every notification has a status (`pending`, `processing`, `sent`, `failed`), its attempt count and the last error.
+- **Channels.**
+  - Webhooks get a JSON `POST`.
+  - Email is sent through any SMTP server set in `SMTP_HOST`.
+  - SMS is sent to an HTTP gateway set in `SMS_GATEWAY_URL`.
+  - When SMTP or the SMS gateway isn't configured, the message is written to the worker log instead, which is handy for local development.
+- **Safety.** Every endpoint needs the `X-API-Key` header. Webhook URLs that point to private or local addresses (such as `localhost`, `10.x.x.x` or cloud metadata) are refused, both when the request comes in and again right before sending.
+
+## API
+
+All endpoints except `/health` need `X-API-Key`.
+
+| Method | Path | What it does |
+|---|---|---|
+| `POST` | `/templates` | Create a template |
+| `GET` | `/templates` | List templates |
+| `POST` | `/dispatch` | Queue a notification and return its log entry (`202`) |
+| `GET` | `/status/{id}` | Status, attempts and last error of a notification |
+| `GET` | `/health` | Health check |
+
+Example:
+
+```bash
+curl -X POST localhost:8001/templates -H 'X-API-Key: change-me' -H 'Content-Type: application/json' \
+  -d '{"template_key": "payment", "subject_template": "Payment received", "body_template": "Hi {{ name }}, we got {{ amount }}."}'
+
+curl -X POST localhost:8001/dispatch -H 'X-API-Key: change-me' -H 'Content-Type: application/json' \
+  -d '{"recipient": "ali@example.com", "channel": "email", "priority": "high", "template_key": "payment", "context": {"name": "Ali", "amount": "$20"}}'
 ```
-                  +---------------------+
-                  |   API Gateway /     |
-                  |   FastAPI Dispatch  |
-                  +----------+----------+
-                             |
-       +---------------------+---------------------+
-       |                     |                     |
-       v                     v                     v
-+------+------+       +------+------+       +------+------+
-| High Queue  |       | Medium Queue|       |  Low Queue  |
-+------+------+       +------+------+       +------+------+
-       |                     |                     |
-       v                     v                     v
-+------+------+       +------+------+       +------+------+
-| High Worker |       |Medium Worker|       | Low Worker  |
-+------+------+       +------+------+       +------+------+
-       |                     |                     |
-       +---------------------+---------------------+
-                             |
-                             v
-               +-------------+-------------+
-               |  Delivery: Webhook/SMTP/  |
-               |  SMS Gateway Providers    |
-               +---------------------------+
+
+## Run it
+
+```bash
+git clone https://github.com/Lochinbek-Rasuljonov/notification-dispatch-service.git
+cd notification-dispatch-service
+cp .env.example .env   # set API_KEY, and SMTP or SMS settings if you have them
+docker compose up --build
 ```
 
-## API Endpoints
-- `POST /templates`: Creates a template with placeholders.
-- `GET /templates`: Lists all registered templates.
-- `POST /dispatch`: Enqueues a notification into the Celery priority queue.
-- `GET /status/{log_id}`: Retrieves delivery logs and current status.
+This starts PostgreSQL (port 5433), Redis, the API on port 8001 and three workers, one per queue.
 
-## Local Setup & Deployment
+## Tests
 
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/Lochinbek-Rasuljonov/notification-dispatch-service.git
-   cd notification-dispatch-service
-   ```
+```bash
+pip install -r requirements-dev.txt
+TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/notifications_test \
+TEST_REDIS_URL=redis://localhost:6379/15 pytest
+```
 
-2. Spin up containers:
-   ```bash
-   docker-compose up --build -d
-   ```
+The tests cover template rendering, validation, the API key, the SSRF guard, and the retry rules. One test runs the real Celery task and checks that a failing webhook is called exactly 3 times. GitHub Actions runs them on every push.
 
-   This launches:
-   - PostgreSQL on port `5433`
-   - Redis on port `6380`
-   - FastAPI application on port `8001`
-   - Celery workers (three separate workers listening on the `high`, `medium`, and `low` queues respectively).
+## Project layout
+
+```
+main.py       API routes
+tasks.py      Celery task: one delivery attempt and the retry schedule
+delivery.py   Template rendering and the email, SMS and webhook senders
+safety.py     Webhook URL check against private addresses
+models.py     Templates and the delivery log
+schemas.py    Request and response models
+tests/        Tests
+```
