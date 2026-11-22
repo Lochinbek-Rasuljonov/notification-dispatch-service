@@ -1,18 +1,30 @@
-from sqlalchemy import Column, Integer, String, DateTime, Enum, JSON, ForeignKey
-from sqlalchemy.orm import relationship
-from datetime import datetime
 import enum
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from sqlalchemy import JSON, DateTime, Enum, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
+
 from database import Base
+
+
+def utcnow() -> datetime:
+    """Naive UTC time, to match the TIMESTAMP WITHOUT TIME ZONE columns."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
 
 class ChannelType(str, enum.Enum):
     EMAIL = "email"
     SMS = "sms"
     WEBHOOK = "webhook"
 
+
 class PriorityType(str, enum.Enum):
-    HIGH = "high"       # Triggered instantly
-    MEDIUM = "medium"   # Processed sequentially
-    LOW = "low"         # Processed during low-load times
+    # Each priority has its own Celery queue and worker, so urgent messages never wait behind bulk ones
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
 
 class DeliveryStatus(str, enum.Enum):
     PENDING = "pending"
@@ -20,23 +32,30 @@ class DeliveryStatus(str, enum.Enum):
     SENT = "sent"
     FAILED = "failed"
 
+
 class NotificationTemplate(Base):
     __tablename__ = "notification_templates"
-    id = Column(Integer, primary_key=True, index=True)
-    template_key = Column(String, unique=True, index=True, nullable=False)
-    subject_template = Column(String, nullable=True) # Used for email
-    body_template = Column(String, nullable=False)    # HTML or text template with {{ placeholders }}
-    created_at = Column(DateTime, default=datetime.utcnow)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    template_key: Mapped[str] = mapped_column(String(100), unique=True, index=True)
+    subject_template: Mapped[Optional[str]] = mapped_column(String(500))  # used for email
+    body_template: Mapped[str] = mapped_column(Text)  # text with {{ placeholders }}
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
 
 class NotificationLog(Base):
     __tablename__ = "notification_logs"
-    id = Column(Integer, primary_key=True, index=True)
-    recipient = Column(String, nullable=False)  # email address, phone number or webhook URL
-    channel = Column(Enum(ChannelType), nullable=False)
-    priority = Column(Enum(PriorityType), default=PriorityType.MEDIUM, nullable=False)
-    status = Column(Enum(DeliveryStatus), default=DeliveryStatus.PENDING, nullable=False)
-    payload = Column(JSON, nullable=True)       # Dynamic template context vars
-    error_message = Column(String, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    sent_at = Column(DateTime, nullable=True)
-    retry_count = Column(Integer, default=0)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    template_key: Mapped[str] = mapped_column(String(100), index=True)
+    recipient: Mapped[str] = mapped_column(String(2000))  # email address, phone number or webhook URL
+    channel: Mapped[ChannelType] = mapped_column(Enum(ChannelType, name="channel_type"))
+    priority: Mapped[PriorityType] = mapped_column(Enum(PriorityType, name="priority_type"), default=PriorityType.MEDIUM)
+    status: Mapped[DeliveryStatus] = mapped_column(
+        Enum(DeliveryStatus, name="delivery_status"), default=DeliveryStatus.PENDING, index=True
+    )
+    context: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # values for the placeholders
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    error_message: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime)

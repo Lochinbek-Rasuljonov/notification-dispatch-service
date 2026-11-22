@@ -1,61 +1,53 @@
-version: "3.8"
+x-app: &app
+  build: .
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/notifications_db
+    REDIS_URL: redis://redis:6379/0
+    DB_NULLPOOL: "1"
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_started
 
 services:
   db:
-    image: postgres:15-alpine
+    image: postgres:16-alpine
     environment:
       POSTGRES_DB: notifications_db
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
     ports:
-      - "5433:5432" # Use 5433 to avoid port collisions with other postgres containers
+      - "5433:5432" # 5433 so it doesn't clash with a local PostgreSQL
     volumes:
       - postgres_notif_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d notifications_db"]
+      interval: 2s
+      retries: 20
 
   redis:
     image: redis:7-alpine
-    ports:
-      - "6380:6379" # Use 6380 to avoid port collisions
 
   api:
-    build: .
+    <<: *app
     ports:
-      - "8001:8000" # Use 8001 to avoid port collisions
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/notifications_db
-    depends_on:
-      - db
-      - redis
+      - "8001:8000"
 
-  # High priority Celery worker
   worker_high:
-    build: .
-    command: celery -A tasks.celery_app worker -Q high --loglevel=info
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/notifications_db
-    depends_on:
-      - redis
-      - db
+    <<: *app
+    command: celery -A tasks.celery_app worker -Q high -n high@%h --loglevel=info
 
-  # Medium priority Celery worker
   worker_medium:
-    build: .
-    command: celery -A tasks.celery_app worker -Q medium --loglevel=info
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/notifications_db
-    depends_on:
-      - redis
-      - db
+    <<: *app
+    command: celery -A tasks.celery_app worker -Q medium -n medium@%h --loglevel=info
 
-  # Low priority Celery worker
   worker_low:
-    build: .
-    command: celery -A tasks.celery_app worker -Q low --loglevel=info
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@db:5432/notifications_db
-    depends_on:
-      - redis
-      - db
+    <<: *app
+    command: celery -A tasks.celery_app worker -Q low -n low@%h --concurrency=1 --loglevel=info
 
 volumes:
   postgres_notif_data:

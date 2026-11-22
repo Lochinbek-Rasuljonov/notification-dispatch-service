@@ -1,85 +1,86 @@
-from fastapi import FastAPI, Depends, HTTPException, status
+import hmac
+import os
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, HTTPException, Security, status
+from fastapi.security import APIKeyHeader
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
-from typing import List
 
-from database import get_db, Base, engine
-from models import NotificationTemplate, NotificationLog, DeliveryStatus
-from schemas import TemplateCreate, TemplateResponse, NotificationRequest, NotificationResponse
-from tasks import dispatch_notification_high, dispatch_notification_medium, dispatch_notification_low
+import tasks
+from database import Base, engine, get_db
+from models import DeliveryStatus, NotificationLog, NotificationTemplate
+from schemas import NotificationRequest, NotificationResponse, TemplateCreate, TemplateResponse
 
-app = FastAPI(title="Notification Dispatch Service")
 
-# Startup DB Initialization
-@app.on_event("startup")
-async def startup():
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
+        # Several API workers start at once; the lock lets one create the tables at a time
+        await conn.execute(text("SELECT pg_advisory_xact_lock(727274)"))
         await conn.run_sync(Base.metadata.create_all)
+    yield
+    await engine.dispose()
 
-# --- TEMPLATE ENDPOINTS ---
-@app.post("/templates", response_model=TemplateResponse, status_code=status.HTTP_201_CREATED)
+
+app = FastAPI(title="Notification Dispatch Service", lifespan=lifespan)
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+def require_api_key(key: str | None = Security(api_key_header)) -> None:
+    expected = os.getenv("API_KEY")
+    if not expected:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="API_KEY is not configured")
+    if not key or not hmac.compare_digest(key, expected):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing X-API-Key")
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.post("/templates", response_model=TemplateResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_api_key)])
 async def create_template(t_in: TemplateCreate, db: AsyncSession = Depends(get_db)):
-    query = select(NotificationTemplate).where(NotificationTemplate.template_key == t_in.template_key)
-    result = await db.execute(query)
-    if result.scalar_one_or_none():
-        raise HTTPException(status_code=400, detail="Template key already exists")
-    
-    template = NotificationTemplate(
-        template_key=t_in.template_key,
-        subject_template=t_in.subject_template,
-        body_template=t_in.body_template
-    )
+    template = NotificationTemplate(**t_in.model_dump())
     db.add(template)
-    await db.commit()
-    await db.refresh(template)
+    try:
+        await db.commit()
+    except IntegrityError:
+        raise HTTPException(status_code=400, detail="Template key already exists")
     return template
 
-@app.get("/templates", response_model=List[TemplateResponse])
-async def list_templates(db: AsyncSession = Depends(get_db)):
-    query = select(NotificationTemplate)
-    result = await db.execute(query)
-    return result.scalars().all()
 
-# --- DISPATCH ENDPOINTS ---
-@app.post("/dispatch", response_model=NotificationResponse, status_code=status.HTTP_202_ACCEPTED)
+@app.get("/templates", response_model=list[TemplateResponse], dependencies=[Depends(require_api_key)])
+async def list_templates(db: AsyncSession = Depends(get_db)):
+    return (await db.scalars(select(NotificationTemplate).order_by(NotificationTemplate.id))).all()
+
+
+@app.post("/dispatch", response_model=NotificationResponse, status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_api_key)])
 async def dispatch_notification(req: NotificationRequest, db: AsyncSession = Depends(get_db)):
-    # Verify template exists
-    query = select(NotificationTemplate).where(NotificationTemplate.template_key == req.template_key)
-    result = await db.execute(query)
-    if not result.scalar_one_or_none():
+    exists = await db.scalar(select(NotificationTemplate.id).where(NotificationTemplate.template_key == req.template_key))
+    if not exists:
         raise HTTPException(status_code=404, detail=f"Template '{req.template_key}' not found")
 
-    # Embed template key in context for the worker
-    payload = req.context.copy()
-    payload["_template_key"] = req.template_key
-
-    # Save log entry
-    log = NotificationLog(
+    entry = NotificationLog(
+        template_key=req.template_key,
         recipient=req.recipient,
         channel=req.channel,
         priority=req.priority,
         status=DeliveryStatus.PENDING,
-        payload=payload
+        context=req.context,
     )
-    db.add(log)
+    db.add(entry)
     await db.commit()
-    await db.refresh(log)
+    await db.refresh(entry)
+    tasks.enqueue(entry.id, req.priority.value)
+    return entry
 
-    # Route task to appropriate Celery priority queue
-    if req.priority == "high":
-        dispatch_notification_high.delay(log.id)
-    elif req.priority == "low":
-        dispatch_notification_low.delay(log.id)
-    else:
-        dispatch_notification_medium.delay(log.id)
 
-    return log
-
-@app.get("/status/{log_id}", response_model=NotificationResponse)
+@app.get("/status/{log_id}", response_model=NotificationResponse, dependencies=[Depends(require_api_key)])
 async def get_status(log_id: int, db: AsyncSession = Depends(get_db)):
-    query = select(NotificationLog).where(NotificationLog.id == log_id)
-    result = await db.execute(query)
-    log = result.scalar_one_or_none()
-    if not log:
-        raise HTTPException(status_code=404, detail="Notification log not found")
-    return log
+    entry = await db.get(NotificationLog, log_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    return entry
