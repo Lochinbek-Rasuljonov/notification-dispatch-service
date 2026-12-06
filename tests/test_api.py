@@ -1,4 +1,8 @@
+import re
+
 import httpx
+
+import tasks
 
 
 async def test_api_key_is_required(client):
@@ -42,3 +46,17 @@ async def test_webhooks_to_internal_addresses_are_refused(client):
     for url in ["http://127.0.0.1:6379/", "http://localhost/hook", "http://10.0.0.5/hook", "http://169.254.169.254/latest/meta-data"]:
         r = await client.post("/dispatch", json={"recipient": url, "channel": "webhook", "template_key": "welcome"})
         assert r.status_code == 422, url
+
+
+async def test_queue_outage_does_not_leave_a_stuck_pending_entry(client, monkeypatch):
+    def broker_down(log_id, priority):
+        raise ConnectionError("Redis is down")
+
+    monkeypatch.setattr(tasks, "enqueue", broker_down)
+    r = await client.post("/dispatch", json={"recipient": "ali@example.com", "channel": "email", "template_key": "welcome"})
+    assert r.status_code == 503
+
+    log_id = int(re.search(r"notification (\d+)", r.json()["detail"]).group(1))
+    status = (await client.get(f"/status/{log_id}")).json()
+    assert status["status"] == "failed"
+    assert "Redis is down" in status["error_message"]

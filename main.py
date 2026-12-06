@@ -74,7 +74,17 @@ async def dispatch_notification(req: NotificationRequest, db: AsyncSession = Dep
     db.add(entry)
     await db.commit()
     await db.refresh(entry)
-    tasks.enqueue(entry.id, req.priority.value)
+    try:
+        tasks.enqueue(entry.id, req.priority.value)
+    except Exception as e:
+        # The queue is down: mark the entry failed so it doesn't stay "pending" forever
+        entry.status = DeliveryStatus.FAILED
+        entry.error_message = f"Could not queue the notification: {e}"[:2000]
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"The queue is unavailable, notification {entry.id} was not sent. Please try again.",
+        )
     return entry
 
 

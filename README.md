@@ -10,6 +10,7 @@ A small service that sends notifications from templates over email, SMS and webh
 - **Priority queues.** Every notification goes to the `high`, `medium` or `low` Celery queue. Each queue has its own worker, so urgent messages never wait behind bulk ones.
 - **Retries with backoff.** A failed delivery is retried after 30 s, then 60 s (the delay doubles each time), up to 3 attempts in total. The attempt count lives in the database and there is exactly one place that schedules a retry, so a message is never sent more times than allowed. A finished notification is never sent again, even if its task runs twice.
 - **Delivery log.** Every notification has a status (`pending`, `processing`, `sent`, `failed`), its attempt count and the last error.
+- **Queue outages.** If Redis can't take the job, `/dispatch` answers `503` and the entry is marked `failed` with the reason, so nothing waits in `pending` forever.
 - **Channels.**
   - Webhooks get a JSON `POST`.
   - Email is sent through any SMTP server set in `SMTP_HOST`.
@@ -58,7 +59,7 @@ TEST_DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/notifica
 TEST_REDIS_URL=redis://localhost:6379/15 pytest
 ```
 
-The tests cover template rendering, validation, the API key, the SSRF guard, and the retry rules. One test runs the real Celery task and checks that a failing webhook is called exactly 3 times. GitHub Actions runs them on every push.
+The tests cover template rendering, validation, the API key, the SSRF guard, the retry rules and a queue outage. One test runs the real Celery task and checks that a failing webhook is called exactly 3 times. GitHub Actions runs them on every push.
 
 ## Project layout
 
