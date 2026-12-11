@@ -16,7 +16,7 @@ A small service that sends notifications from templates over email, SMS and webh
   - Email is sent through any SMTP server set in `SMTP_HOST`.
   - SMS is sent to an HTTP gateway set in `SMS_GATEWAY_URL`.
   - When SMTP or the SMS gateway isn't configured, the message is written to the worker log instead, which is handy for local development.
-- **Safety.** Every endpoint needs the `X-API-Key` header. Webhook URLs that point to private or local addresses (such as `localhost`, `10.x.x.x` or cloud metadata) are refused, both when the request comes in and again right before sending.
+- **Safety.** Every endpoint needs the `X-API-Key` header. Webhook URLs that point to private or local addresses (such as `localhost`, `10.x.x.x` or cloud metadata) are refused when the request comes in. When the webhook is sent, the address the connection really goes to is checked ([httpx-secure](https://pypi.org/project/httpx-secure/)), so changing the DNS record in between doesn't help. A test covers this.
 
 ## API
 
@@ -72,3 +72,7 @@ models.py     Templates and the delivery log
 schemas.py    Request and response models
 tests/        Tests
 ```
+
+## License
+
+MIT

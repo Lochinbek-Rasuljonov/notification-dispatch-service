@@ -7,8 +7,7 @@ import smtplib
 from email.message import EmailMessage
 
 import httpx
-
-from safety import check_webhook_url
+from httpx_secure import SSRFProtectionError, httpx_ssrf_protection
 
 log = logging.getLogger(__name__)
 
@@ -28,11 +27,15 @@ def render_template(template: str, context: dict) -> str:
 
 
 async def send_webhook(recipient: str, subject: str, body: str) -> None:
-    # Checked again at send time, in case the host's DNS changed since the request
-    await asyncio.to_thread(check_webhook_url, recipient)
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, trust_env=False) as client:
+        if os.getenv("ALLOW_PRIVATE_WEBHOOKS") != "1":
+            # Looking the host up here and again while connecting would leave a gap in which its
+            # DNS record can change. This checks the very address the connection goes to.
+            httpx_ssrf_protection(client)
         try:
             response = await client.post(recipient, json={"subject": subject, "body": body})
+        except SSRFProtectionError as e:
+            raise DeliveryError("Webhook host points to a private or local address") from e
         except httpx.HTTPError as e:
             raise DeliveryError(f"Webhook request failed: {e}") from e
     if response.status_code >= 400:
